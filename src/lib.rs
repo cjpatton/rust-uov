@@ -12,6 +12,7 @@ use std::ops::Range;
 
 mod aligned;
 mod gf;
+pub mod hazmat;
 #[cfg(feature = "signature3")]
 mod signature_traits;
 
@@ -51,7 +52,7 @@ pub static UOV_V: Params = Params { name: "OV(256,259,96)-classic", bits: 8, n: 
 /// What can go wrong when you load a key, sign or verify.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    /// The key or the signature doesn't have the right size for this variant.
+    /// An input has the wrong length.
     InvalidLength,
     /// The signature doesn't match the message and the public key, so don't trust the message.
     InvalidSignature,
@@ -62,7 +63,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Error::InvalidLength => "key or signature has the wrong length for this parameter set",
+            Error::InvalidLength => "invalid input length",
             Error::InvalidSignature => "signature doesn't match the message and public key",
             Error::SigningFailed => {
                 "no invertible system after 255 vinegar attempts, so the secret key is probably corrupted"
@@ -160,9 +161,19 @@ impl Params {
         SEED_LEN + (self.n - self.m) * self.bits / 8 * self.m + self.p12_len()
     }
 
+    /// Size of a target for [`hazmat::derive_preimage`], in bytes.
+    pub const fn target_len(&self) -> usize {
+        self.m * self.bits / 8
+    }
+
+    /// Size of the preimage returned by [`hazmat::derive_preimage`], in bytes.
+    pub const fn preimage_len(&self) -> usize {
+        self.n * self.bits / 8
+    }
+
     /// Size of a signature, in bytes. It's the same for all messages.
     pub const fn signature_len(&self) -> usize {
-        self.n * self.bits / 8 + SALT_LEN
+        self.preimage_len() + SALT_LEN
     }
 
     /// Creates a new key pair. You can use `rand::rng()` as the random generator.
@@ -291,8 +302,23 @@ impl PublicKey {
         if sig.len() != p.signature_len() {
             return Err(Error::InvalidLength);
         }
-        let (v, n, mb) = (p.n - p.m, p.n, p.m * p.bits / 8);
-        let (w, salt) = sig.split_at(n * p.bits / 8);
+        let (w, salt) = sig.split_at(p.preimage_len());
+        let y = self.eval(w)?;
+        let mut h = X::default();
+        msg.iter().for_each(|part| h.update(part));
+        h.update(salt);
+        let mut digest = vec![0; p.target_len()];
+        h.finalize(&mut digest);
+        if ct_codecs::verify(&y, &digest) { Ok(()) } else { Err(Error::InvalidSignature) }
+    }
+
+    /// Evaluates the public map in constant time with respect to the preimage `w`.
+    pub fn eval(&self, w: &[u8]) -> Result<Vec<u8>, Error> {
+        let p = self.params;
+        if w.len() != p.preimage_len() {
+            return Err(Error::InvalidLength);
+        }
+        let (v, n, mb) = (p.n - p.m, p.n, p.target_len());
         let w = Multipliers::new(Backend::available(p.bits).next().unwrap(), w);
 
         // P1, P2 and P3
@@ -300,12 +326,7 @@ impl PublicKey {
         let rows = rows.chain((v..n).map(|i| (i, i..n)));
         let mut y = vec![0; mb];
         add_quadratic_map(&w, n, &self.bytes, rows, &mut y);
-        let mut h = X::default();
-        msg.iter().for_each(|part| h.update(part));
-        h.update(salt);
-        let mut digest = vec![0; mb];
-        h.finalize(&mut digest);
-        if ct_codecs::verify(&y, &digest) { Ok(()) } else { Err(Error::InvalidSignature) }
+        Ok(y)
     }
 }
 
@@ -373,20 +394,26 @@ impl SecretKey {
         msg: &[&[u8]],
         salt: &[u8; SALT_LEN],
     ) -> Result<Vec<u8>, Error> {
-        let p = self.params;
-        let (v, o, mb) = (p.n - p.m, p.m, p.m * p.bits / 8);
-        let vb = v * p.bits / 8;
-        let backend = Backend::available(p.bits).next().unwrap();
-        let (seed, rest) = self.bytes.split_at(SEED_LEN);
-        let (o_bytes, rest) = rest.split_at(vb * o);
-        let (p1, s) = rest.split_at(mb * (v * (v + 1) / 2));
-
         let mut h = X::default();
         msg.iter().for_each(|part| h.update(part));
         h.update(salt);
-        let mut y = vec![0; mb];
+        let mut y = vec![0; self.params.target_len()];
         h.clone().finalize(&mut y);
-        h.update(seed);
+        h.update(self.seed());
+
+        let mut sig = self.solve_preimage(&y, h)?;
+        sig.extend_from_slice(salt);
+        Ok(sig)
+    }
+
+    fn solve_preimage(&self, y: &[u8], h: impl Xof) -> Result<Vec<u8>, Error> {
+        let p = self.params;
+        let (v, o, mb) = (p.n - p.m, p.m, p.target_len());
+        let vb = v * p.bits / 8;
+        let backend = Backend::available(p.bits).next().unwrap();
+        let (_seed, rest) = self.bytes.split_at(SEED_LEN);
+        let (o_bytes, rest) = rest.split_at(vb * o);
+        let (p1, s) = rest.split_at(mb * (v * (v + 1) / 2));
 
         for ctr in 0..u8::MAX {
             let mut h = h.clone();
@@ -404,12 +431,12 @@ impl SecretKey {
             for (i, s_rows) in s.chunks(16 * o * mb).enumerate() {
                 vinegar.mul_add(16 * i, v, s_rows, l_only, o * mb);
             }
-            rhs.copy_from_slice(&y);
+            rhs.copy_from_slice(y);
             add_quadratic_map(&vinegar, v, p1, (0..v).map(|i| (i, i..v)), rhs);
             let Some(x) = (backend.solve)(l, mb) else { continue };
 
             Multipliers::new(backend, &x).mul_add(0, o, o_bytes, &mut vinegar_bytes, vb);
-            return Ok([&vinegar_bytes[..], &x, salt].concat());
+            return Ok([&vinegar_bytes[..], &x].concat());
         }
         Err(Error::SigningFailed)
     }
