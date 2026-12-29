@@ -313,6 +313,10 @@ impl PublicKey {
     }
 
     /// Evaluates the public map in constant time with respect to the preimage `w`.
+    ///
+    /// `w` must be [`Params::preimage_len`] bytes long, and the output is [`Params::target_len`] bytes long.
+    ///
+    /// Returns [`Error::InvalidLength`] if `w` has the wrong length.
     pub fn eval(&self, w: &[u8]) -> Result<Vec<u8>, Error> {
         let p = self.params;
         if w.len() != p.preimage_len() {
@@ -401,17 +405,15 @@ impl SecretKey {
         h.clone().finalize(&mut y);
         h.update(self.seed());
 
-        let mut sig = self.solve_preimage(&y, h)?;
-        sig.extend_from_slice(salt);
-        Ok(sig)
+        self.solve_preimage(&y, h, salt)
     }
 
-    fn solve_preimage(&self, y: &[u8], h: impl Xof) -> Result<Vec<u8>, Error> {
+    fn solve_preimage(&self, y: &[u8], h: impl Xof, suffix: &[u8]) -> Result<Vec<u8>, Error> {
         let p = self.params;
         let (v, o, mb) = (p.n - p.m, p.m, p.target_len());
         let vb = v * p.bits / 8;
         let backend = Backend::available(p.bits).next().unwrap();
-        let (_seed, rest) = self.bytes.split_at(SEED_LEN);
+        let rest = &self.bytes[SEED_LEN..];
         let (o_bytes, rest) = rest.split_at(vb * o);
         let (p1, s) = rest.split_at(mb * (v * (v + 1) / 2));
 
@@ -436,7 +438,7 @@ impl SecretKey {
             let Some(x) = (backend.solve)(l, mb) else { continue };
 
             Multipliers::new(backend, &x).mul_add(0, o, o_bytes, &mut vinegar_bytes, vb);
-            return Ok([&vinegar_bytes[..], &x].concat());
+            return Ok([&vinegar_bytes[..], &x, suffix].concat());
         }
         Err(Error::SigningFailed)
     }
